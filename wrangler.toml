@@ -20,3 +20,10 @@ AUTH_ORIGIN = "https://key.10171017.xyz"
 binding = "AUTH"
 service = "1017-key"
 entrypoint = "AuthService"
+
+
+# 浏览器组件作为文本，由 Worker 以 JavaScript 模块响应。
+[[rules]]
+type = "Text"
+globs = ["**/1017k-ui.js"]
+fallthrough = true

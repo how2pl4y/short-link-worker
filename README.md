@@ -110,4 +110,6 @@ id = "YOUR_KV_NAMESPACE_ID_HERE"
 | `POST /admin/api/update` | admin | links.update + CSRF |
 | `POST /admin/api/delete` | admin | links.delete + CSRF |
 
+首页和后台使用同版本 `1017k-ui.js` 的账号组件，支持统一登录、头像、账号菜单和退出登录。退出本应用后访问公开的 `/signed-out` 页面。
+
 后台短链是共享的应用数据。账号身份和授权由中心实时验证，旧密码和旧 Cookie 已退出鉴权流程。

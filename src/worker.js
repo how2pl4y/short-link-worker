@@ -14,6 +14,7 @@ const MAX_EXPIRE_DAYS = 7;           // 前台最大有效天数
 const MAX_VISITS = 100;              // 前台最大访问次数
 const SHORT_CODE_LENGTH = 6;         // 短码长度
 import { create1017Key, AuthError } from './1017k.js';
+import accountScript from './1017k-ui.js';
 
 // 前台 API 参数名混淆（随机风格变量名，降低直接构造请求绕过限制的便利性）
 // 后台不使用这些 key，仍用明文 expireDays / maxVisits
@@ -24,6 +25,22 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
+
+    if (path === '/assets/1017k-ui.js') {
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return jsonResponse({ error: 'Method Not Allowed' }, 405);
+      }
+      return new Response(request.method === 'HEAD' ? null : accountScript, {
+        headers: {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff'
+        }
+      });
+    }
+    if (path === '/signed-out' && request.method === 'GET') {
+      return htmlResponse(getSignedOutHTML());
+    }
 
     // 公开短链与创建入口独立于认证服务。
     if (path.startsWith('/auth/') || path.startsWith('/admin')) {
@@ -122,6 +139,7 @@ function getFrontendHTML(baseUrl) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>短链生成器</title>
+  <script type="module" src="/assets/1017k-ui.js"></script>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     :root { color-scheme: dark; }
@@ -202,7 +220,7 @@ function getFrontendHTML(baseUrl) {
       display: none;
     }
     .error.show { display: block; }
-    .admin-link { text-align: center; margin-top: 18px; }
+    .admin-link { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin-top: 18px; }
     .admin-link a {
       color: #777;
       font-size: 13px;
@@ -255,6 +273,7 @@ function getFrontendHTML(baseUrl) {
     </div>
     
     <div class="admin-link">
+      <key1017-account theme="dark" compact return-to="/admin"></key1017-account>
       <a href="/admin">管理后台</a>
     </div>
   </div>
@@ -424,6 +443,40 @@ async function handleRedirect(request, env, code) {
   return Response.redirect(data.url, 302);
 }
 
+function getSignedOutHTML() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>已退出登录</title>
+  <script type="module" src="/assets/1017k-ui.js"></script>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center;
+      padding: 20px; box-sizing: border-box; background: #0a0a0a;
+      color: #f2f2f2; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main { width: 100%; max-width: 340px; box-sizing: border-box; text-align: center;
+      padding: 24px; background: #111; border: 1px solid #242424; border-radius: 10px; }
+    h1 { font-size: 20px; margin: 0 0 20px; }
+    .actions { display: flex; flex-direction: column; gap: 16px; align-items: center; }
+    a { color: #ddd; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>已退出短链应用</h1>
+    <div class="actions">
+      <key1017-login-button theme="dark" return-to="/admin"></key1017-login-button>
+      <a href="/">返回首页</a>
+    </div>
+  </main>
+</body>
+</html>`;
+}
+
 /* ==================== 后台管理 ==================== */
 
 function escapeHTML(value) {
@@ -432,7 +485,7 @@ function escapeHTML(value) {
   }[char]));
 }
 
-function getAdminDashboardHTML(links, baseUrl, user) {
+function getAdminDashboardHTML(links, baseUrl) {
   const rows = links.map(l => {
     const expireStr = l.expireAt ? new Date(l.expireAt).toLocaleString('zh-CN') : '永久';
     const remaining = l.maxVisits > 0 ? `${l.visits || 0} / ${l.maxVisits}` : `${l.visits || 0} / 无限制`;
@@ -458,6 +511,7 @@ function getAdminDashboardHTML(links, baseUrl, user) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>短链管理后台</title>
+  <script type="module" src="/assets/1017k-ui.js"></script>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     :root { color-scheme: dark; }
@@ -477,7 +531,7 @@ function getAdminDashboardHTML(links, baseUrl, user) {
       flex-wrap: wrap;
     }
     h1 { font-size: 20px; font-weight: 600; }
-    .stats { color: #666; font-size: 12px; margin-top: 4px; }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .btn {
       padding: 8px 12px;
       border: 1px solid #303030;
@@ -488,7 +542,6 @@ function getAdminDashboardHTML(links, baseUrl, user) {
       color: #ddd;
     }
     .btn:hover { background: #222; }
-    .btn-danger { color: #ff8a8a; }
     table {
       width: 100%;
       max-width: 1200px;
@@ -546,12 +599,11 @@ function getAdminDashboardHTML(links, baseUrl, user) {
   <div class="header">
     <div>
       <h1>管理后台</h1>
-      <p class="stats">1017K · @${escapeHTML(user.username)} · <a href="/auth/account" style="color:#ddd">管理账号</a></p>
     </div>
-    <div>
+    <div class="header-actions">
       <button class="btn" onclick="showCreateModal()">新建</button>
-      <button class="btn" style="background:#95a5a6;margin-left:8px;" onclick="location.href='/'">首页</button>
-      <button class="btn btn-danger" style="margin-left:8px;" onclick="logout()">退出</button>
+      <button class="btn" style="background:#95a5a6;" onclick="location.href='/'">首页</button>
+      <key1017-account theme="dark" compact return-to="/admin"></key1017-account>
     </div>
   </div>
 
@@ -680,11 +732,6 @@ function getAdminDashboardHTML(links, baseUrl, user) {
       }
     }
 
-    async function logout() {
-      const res = await authenticatedPost('/auth/logout');
-      if (res.ok || res.status === 401) location.href = '/';
-      else alert('退出状态未确认，请重新检查登录状态');
-    }
   </script>
 </body>
 </html>`;
@@ -812,5 +859,5 @@ async function handleAdmin(request, env, path, key) {
   const links = await getAllLinks(env);
   // 按创建时间倒序
   links.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  return htmlResponse(getAdminDashboardHTML(links, base, guard.user));
+  return htmlResponse(getAdminDashboardHTML(links, base));
 }
