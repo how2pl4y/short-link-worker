@@ -1,10 +1,10 @@
 /**
  * Cloudflare Worker 短链生成器
  * 前台：有效期最多7天，访问次数最多100次
- * 后台：密码鉴权，无视限制，最多同时存在100条短链
+ * 后台：1017K 统一通行证鉴权，无视前台限制，最多同时存在100条短链
  *
  * 环境变量（CF Dashboard → Settings → Variables and Secrets）：
- * - ADMIN_PASSWORD (Secret)  管理后台密码
+ * - APP_SECRET / TX_SECRET  1017K 应用密钥 / 事务密钥
  * - SHORT_HOST               短链主机名，例如 https://s.example.com （不含末尾斜杠）
  *                            未设置时回退到请求的 origin
  */
@@ -13,7 +13,7 @@ const MAX_LINKS = 100;               // 最多同时存在的短链数量
 const MAX_EXPIRE_DAYS = 7;           // 前台最大有效天数
 const MAX_VISITS = 100;              // 前台最大访问次数
 const SHORT_CODE_LENGTH = 6;         // 短码长度
-const ADMIN_COOKIE = 'admin_token';  // 后台登录 Cookie 名称
+import { create1017Key, AuthError } from './1017k.js';
 
 // 前台 API 参数名混淆（随机风格变量名，降低直接构造请求绕过限制的便利性）
 // 后台不使用这些 key，仍用明文 expireDays / maxVisits
@@ -25,6 +25,22 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    // 公开短链与创建入口独立于认证服务。
+    if (path.startsWith('/auth/') || path.startsWith('/admin')) {
+      let key;
+      try {
+        key = create1017Key(env);
+      } catch {
+        return new Response('认证服务暂不可用', { status: 503, headers: { 'Cache-Control': 'no-store' } });
+      }
+      const response = await key.handle(request) || await handleAdmin(request, env, path, key);
+      if (/(?:^|;\s*)admin_token=/.test(request.headers.get('Cookie') || '')) {
+        response.headers.append('Set-Cookie', 'admin_token=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0');
+      }
+      response.headers.set('Cache-Control', 'no-store');
+      return response;
+    }
+
     // 路由分发
     if (path === '/' || path === '') {
       return handleFrontend(request, env);
@@ -32,9 +48,6 @@ export default {
     // 修复：/api/create 必须进入前台处理，否则会落到短链跳转逻辑
     if (path === '/api/create') {
       return handleFrontend(request, env);
-    }
-    if (path.startsWith('/admin')) {
-      return handleAdmin(request, env, path);
     }
     // 短链跳转
     return handleRedirect(request, env, path.slice(1));
@@ -413,105 +426,13 @@ async function handleRedirect(request, env, code) {
 
 /* ==================== 后台管理 ==================== */
 
-function checkAdminAuth(request, env) {
-  const cookie = request.headers.get('Cookie') || '';
-  const match = cookie.match(new RegExp(`${ADMIN_COOKIE}=([^;]+)`));
-  if (!match) return false;
-  // 简单 token：password 的 base64
-  const expected = btoa(env.ADMIN_PASSWORD || 'admin');
-  return match[1] === expected;
+function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[char]));
 }
 
-function setAdminCookie(password) {
-  const token = btoa(password);
-  return `${ADMIN_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400`;
-}
-
-function getAdminLoginHTML() {
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>管理后台登录</title>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    :root { color-scheme: dark; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: #0a0a0a;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .box {
-      width: 100%;
-      max-width: 340px;
-      background: #111;
-      border: 1px solid #242424;
-      padding: 24px;
-      border-radius: 10px;
-    }
-    h2 { color: #f2f2f2; font-size: 20px; font-weight: 600; margin-bottom: 20px; }
-    input {
-      width: 100%;
-      padding: 11px 12px;
-      border: 1px solid #303030;
-      border-radius: 7px;
-      background: #0b0b0b;
-      color: #fff;
-      font-size: 14px;
-      margin-bottom: 12px;
-    }
-    input:focus { outline: none; border-color: #666; }
-    input::placeholder { color: #555; }
-    button {
-      width: 100%;
-      padding: 11px;
-      background: #f2f2f2;
-      color: #111;
-      border: none;
-      border-radius: 7px;
-      font-size: 14px;
-      cursor: pointer;
-      font-weight: 600;
-    }
-    button:hover { background: #dcdcdc; }
-    .error { color: #ff7070; font-size: 13px; margin-top: 10px; display: none; }
-  </style>
-</head>
-<body>
-  <div class="box">
-    <h2>管理后台</h2>
-    <form id="loginForm">
-      <input type="password" id="password" placeholder="密码" required autofocus>
-      <button type="submit">进入</button>
-    </form>
-    <div class="error" id="error"></div>
-  </div>
-  <script>
-    document.getElementById('loginForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const res = await fetch('/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: document.getElementById('password').value })
-      });
-      const data = await res.json();
-      if (res.ok) {
-        location.href = '/admin';
-      } else {
-        document.getElementById('error').textContent = data.error || '密码错误';
-        document.getElementById('error').style.display = 'block';
-      }
-    });
-  </script>
-</body>
-</html>`;
-}
-
-function getAdminDashboardHTML(links, baseUrl) {
+function getAdminDashboardHTML(links, baseUrl, user) {
   const rows = links.map(l => {
     const expireStr = l.expireAt ? new Date(l.expireAt).toLocaleString('zh-CN') : '永久';
     const remaining = l.maxVisits > 0 ? `${l.visits || 0} / ${l.maxVisits}` : `${l.visits || 0} / 无限制`;
@@ -520,7 +441,7 @@ function getAdminDashboardHTML(links, baseUrl) {
       : '<span style="color:#8fd18f">有效</span>';
     return `<tr>
       <td><a href="${baseUrl}/${l.code}" target="_blank">${l.code}</a></td>
-      <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${l.url}">${l.url}</td>
+      <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHTML(l.url)}">${escapeHTML(l.url)}</td>
       <td>${remaining}</td>
       <td>${expireStr}</td>
       <td>${status}</td>
@@ -625,6 +546,7 @@ function getAdminDashboardHTML(links, baseUrl) {
   <div class="header">
     <div>
       <h1>管理后台</h1>
+      <p class="stats">1017K · @${escapeHTML(user.username)} · <a href="/auth/account" style="color:#ddd">管理账号</a></p>
     </div>
     <div>
       <button class="btn" onclick="showCreateModal()">新建</button>
@@ -682,6 +604,17 @@ function getAdminDashboardHTML(links, baseUrl) {
   <script>
     const MAX_LINKS = ${MAX_LINKS};
 
+    async function authenticatedPost(path, body) {
+      const csrf = await fetch('/auth/csrf', { cache: 'no-store' });
+      if (!csrf.ok) return csrf;
+      const { data } = await csrf.json();
+      return fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': data.csrfToken },
+        body: body === undefined ? undefined : JSON.stringify(body)
+      });
+    }
+
     function showCreateModal() {
       document.getElementById('modalTitle').textContent = '新建短链';
       document.getElementById('editCode').value = '';
@@ -697,7 +630,7 @@ function getAdminDashboardHTML(links, baseUrl) {
       fetch('/admin/api/link?code=' + code)
         .then(r => r.json())
         .then(data => {
-          if (data.error) return alert(data.error);
+          if (data.error) return alert(data.error?.message || data.error);
           document.getElementById('modalTitle').textContent = '编辑短链';
           document.getElementById('editCode').value = code;
           document.getElementById('mUrl').value = data.url;
@@ -728,14 +661,10 @@ function getAdminDashboardHTML(links, baseUrl) {
       const url = editCode ? '/admin/api/update' : '/admin/api/create';
       if (editCode) body.code = editCode;
 
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
+      const res = await authenticatedPost(url, body);
       const data = await res.json();
       if (!res.ok) {
-        alert(data.error || '操作失败');
+        alert(data.error?.message || data.error || '操作失败');
         return;
       }
       location.reload();
@@ -743,67 +672,41 @@ function getAdminDashboardHTML(links, baseUrl) {
 
     async function deleteLink(code) {
       if (!confirm('确定删除短链 ' + code + ' 吗？')) return;
-      const res = await fetch('/admin/api/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code })
-      });
+      const res = await authenticatedPost('/admin/api/delete', { code });
       if (res.ok) location.reload();
       else {
         const data = await res.json();
-        alert(data.error || '删除失败');
+        alert(data.error?.message || data.error || '删除失败');
       }
     }
 
     async function logout() {
-      await fetch('/admin/logout', { method: 'POST' });
-      location.href = '/admin';
+      const res = await authenticatedPost('/auth/logout');
+      if (res.ok || res.status === 401) location.href = '/';
+      else alert('退出状态未确认，请重新检查登录状态');
     }
   </script>
 </body>
 </html>`;
 }
 
-async function handleAdmin(request, env, path) {
+async function handleAdmin(request, env, path, key) {
   const url = new URL(request.url);
-  const isAuthed = checkAdminAuth(request, env);
   const base = getShortBase(env, url);
+  const page = (path === '/admin' || path === '/admin/') && request.method === 'GET';
+  const permissions = {
+    'GET /admin/api/link': 'links.read',
+    'POST /admin/api/create': 'links.create',
+    'POST /admin/api/update': 'links.update',
+    'POST /admin/api/delete': 'links.delete'
+  };
+  const permission = page ? 'links.read' : permissions[request.method + ' ' + path];
+  if (!permission) return jsonResponse({ error: 'Not Found' }, 404);
 
-  // 登录
-  if (path === '/admin/login' && request.method === 'POST') {
-    try {
-      const { password } = await request.json();
-      if (password === (env.ADMIN_PASSWORD || 'admin')) {
-        return new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/json',
-            'Set-Cookie': setAdminCookie(password)
-          }
-        });
-      }
-      return jsonResponse({ error: '密码错误' }, 401);
-    } catch {
-      return jsonResponse({ error: '请求错误' }, 400);
-    }
-  }
-
-  // 退出
-  if (path === '/admin/logout' && request.method === 'POST') {
-    return new Response(JSON.stringify({ ok: true }), {
-      headers: {
-        'Content-Type': 'application/json',
-        'Set-Cookie': `${ADMIN_COOKIE}=; Path=/; Max-Age=0`
-      }
-    });
-  }
-
-  // 未登录
-  if (!isAuthed) {
-    if (path.startsWith('/admin/api')) {
-      return jsonResponse({ error: '未登录' }, 401);
-    }
-    return htmlResponse(getAdminLoginHTML());
+  const guard = await key.requireUser(request, { role: 'admin', permission, mode: page ? 'page' : 'api' });
+  if (!guard.ok) return guard.response;
+  if (request.method === 'POST' && !(await key.verifyCsrf(request))) {
+    return key.errorResponse(new AuthError('forbidden'));
   }
 
   // API
@@ -909,5 +812,5 @@ async function handleAdmin(request, env, path) {
   const links = await getAllLinks(env);
   // 按创建时间倒序
   links.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  return htmlResponse(getAdminDashboardHTML(links, base));
+  return htmlResponse(getAdminDashboardHTML(links, base, guard.user));
 }

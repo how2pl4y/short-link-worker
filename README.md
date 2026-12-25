@@ -1,11 +1,11 @@
 # Cloudflare Worker 短链生成器
 
-基于 Cloudflare Workers + KV 的轻量短链接服务。支持有效期、访问次数限制，带密码保护的管理后台。
+基于 Cloudflare Workers + KV 的轻量短链接服务。支持有效期、访问次数限制，带 1017K 统一通行证保护的管理后台。
 
 ## 功能
 
 - 前台创建：有效期最长 7 天，访问次数最多 100 次
-- 管理后台：密码登录，可无视前台限制创建/编辑/删除
+- 管理后台：1017K 登录，可无视前台限制创建/编辑/删除
 - 最多同时 100 条短链
 - 过期或次数用尽后自动删除
 - 短码为 3 位英文大小写 + 数字
@@ -27,7 +27,7 @@ Workers & Pages → Create → Connect to Git，选择仓库：
 
 | 配置项 | 值 |
 |--------|-----|
-| Project name | `short-link` |
+| Project name | `short-link-worker` |
 | Production branch | `main` |
 | Build command | 留空 |
 | Deploy command | `npx wrangler deploy` |
@@ -45,7 +45,8 @@ Worker → Settings → Variables and Secrets：
 
 | 名称 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `ADMIN_PASSWORD` | Secret | 是 | 后台登录密码 |
+| `APP_SECRET` | Secret | 是 | 1017K 应用密钥 |
+| `TX_SECRET` | Secret | 是 | 独立的事务和 CSRF 密钥 |
 | `SHORT_HOST` | Variable | 否 | 短链主机名，如 `https://s.example.com` |
 
 保存后重新部署。
@@ -60,7 +61,7 @@ Worker → Settings → Variables and Secrets：
 `wrangler.toml`：
 
 ```toml
-name = "short-link"
+name = "short-link-worker"
 main = "src/worker.js"
 compatibility_date = "2024-09-23"
 
@@ -87,7 +88,26 @@ id = "YOUR_KV_NAMESPACE_ID_HERE"
 
 ## 安全建议
 
-1. 使用强密码，`ADMIN_PASSWORD` 设为 Secret
-2. 建议绑定自定义域名，并用 Cloudflare Access 保护 `/admin`
-3. 设置 `SHORT_HOST` 为正式域名
+1. 通过 1017K 中心授予应用角色与权限。
+2. 将 `APP_SECRET`、`TX_SECRET` 设为独立的运行时 Secret。
+3. 设置 `SHORT_HOST` 为正式域名。
 
+
+
+## 1017K 应用授权
+
+- 应用 ID：`short-link`
+- 正式地址：https://share.10171017.xyz/
+- 回调地址：https://share.10171017.xyz/auth/callback
+- 认证中心：https://key.10171017.xyz
+- Service Binding：`AUTH` → `1017-key` / `AuthService`
+
+| 路由 | 角色 | 权限 |
+| --- | --- | --- |
+| `/`、`/api/create`、短链跳转 | 公开 | 原有业务限制 |
+| `/admin`、`GET /admin/api/link` | admin | links.read |
+| `POST /admin/api/create` | admin | links.create + CSRF |
+| `POST /admin/api/update` | admin | links.update + CSRF |
+| `POST /admin/api/delete` | admin | links.delete + CSRF |
+
+后台短链是共享的应用数据。账号身份和授权由中心实时验证，旧密码和旧 Cookie 已退出鉴权流程。

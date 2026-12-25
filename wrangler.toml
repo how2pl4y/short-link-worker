@@ -1,4 +1,4 @@
-name = "short-link"
+name = "short-link-worker"
 main = "src/worker.js"
 compatibility_date = "2024-09-23"
 
@@ -9,3 +9,14 @@ compatibility_date = "2024-09-23"
 [[kv_namespaces]]
 binding = "LINKS"
 id = "9bc8c78c1cd449359c29294dec54450c"
+
+
+[vars]
+APP_ID = "short-link"
+APP_ORIGIN = "https://share.10171017.xyz"
+AUTH_ORIGIN = "https://key.10171017.xyz"
+
+[[services]]
+binding = "AUTH"
+service = "1017-key"
+entrypoint = "AuthService"
