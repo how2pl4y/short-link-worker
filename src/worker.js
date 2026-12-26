@@ -9,17 +9,13 @@
  *                            未设置时回退到请求的 origin
  */
 
-const MAX_LINKS = 100;               // 最多同时存在的短链数量
-const MAX_EXPIRE_DAYS = 7;           // 前台最大有效天数
-const MAX_VISITS = 100;              // 前台最大访问次数
 const SHORT_CODE_LENGTH = 6;         // 短码长度
 import { create1017Key, AuthError } from './1017k.js';
 import accountScript from './1017k-ui.js';
+import { getFrontendHTML, getAdminDashboardHTML, getSignedOutHTML, getUnavailableHTML } from './ui.js';
 
-// 前台 API 参数名混淆（随机风格变量名，降低直接构造请求绕过限制的便利性）
-// 后台不使用这些 key，仍用明文 expireDays / maxVisits
-const FRONT_EXPIRE_KEY = 'k7x_p2q9m';
-const FRONT_VISITS_KEY = 'v3n_r8t1w';
+import { MAX_LINKS, LinkInputError, normalizeUrl, validatePublicPolicy, adminInteger,
+  expiresForDays, issueTicket, verifyTicket, readJsonObject } from './link-policy.js';
 
 export default {
   async fetch(request, env, ctx) {
@@ -43,7 +39,7 @@ export default {
     }
 
     // 公开短链与创建入口独立于认证服务。
-    if (path.startsWith('/auth/') || path.startsWith('/admin')) {
+    if (path.startsWith('/auth/') || path === '/admin' || path.startsWith('/admin/')) {
       let key;
       try {
         key = create1017Key(env);
@@ -63,7 +59,7 @@ export default {
       return handleFrontend(request, env);
     }
     // 修复：/api/create 必须进入前台处理，否则会落到短链跳转逻辑
-    if (path === '/api/create') {
+    if (path === '/api/create' || path === '/api/create-ticket') {
       return handleFrontend(request, env);
     }
     // 短链跳转
@@ -87,7 +83,7 @@ function generateShortCode(length = SHORT_CODE_LENGTH) {
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8' }
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
   });
 }
 
@@ -109,632 +105,204 @@ function getShortBase(env, requestUrl) {
   return requestUrl.origin;
 }
 
+async function* keysWithPrefix(env, prefix) {
+  let cursor;
+  do {
+    const list = await env.LINKS.list({ prefix, ...(cursor ? { cursor } : {}) });
+    yield* list.keys;
+    cursor = list.list_complete === false ? list.cursor : undefined;
+    if (list.list_complete === false && !cursor) throw new Error('Incomplete link list');
+  } while (cursor);
+}
+
+function linkKeys(env) {
+  return keysWithPrefix(env, 'link:');
+}
+
 async function getAllLinks(env) {
-  const list = await env.LINKS.list({ prefix: 'link:' });
   const links = [];
-  for (const key of list.keys) {
-    const value = await env.LINKS.get(key.name, 'json');
+  for await (const item of linkKeys(env)) {
+    const value = await env.LINKS.get(item.name, 'json');
     if (value) {
-      links.push({ code: key.name.replace('link:', ''), ...value });
+      const { ticketNonce, ...data } = value;
+      links.push({ code: item.name.slice('link:'.length), ...data });
     }
   }
   return links;
 }
 
-async function countLinks(env) {
-  const list = await env.LINKS.list({ prefix: 'link:' });
-  return list.keys.length;
+// Reserve capacity using expiring keys in the existing KV namespace. Listing
+// both live links and in-flight reservations reduces concurrent overbooking
+// where writes are visible. KV has no cross-location atomic transaction.
+async function withCapacity(env, code, action) {
+  const reservation = `reserve:${Date.now()}:${crypto.randomUUID()}:${code}`;
+  await env.LINKS.put(reservation, '1', { expirationTtl: 60 });
+  try {
+    const pending = [reservation];
+    for await (const item of keysWithPrefix(env, 'reserve:')) pending.push(item.name);
+    const existing = new Set();
+    for await (const item of linkKeys(env)) {
+      existing.add(item.name.slice('link:'.length));
+      if (existing.size >= MAX_LINKS) {
+        throw new LinkInputError(`当前已达上限（${MAX_LINKS} 条），请联系管理员清理`, 403);
+      }
+    }
+    const inFlight = new Set();
+    for (const key of pending.sort()) {
+      const pendingCode = key.slice(key.lastIndexOf(':') + 1);
+      if (!existing.has(pendingCode)) inFlight.add(pendingCode);
+    }
+    if (![...inFlight].slice(0, MAX_LINKS - existing.size).includes(code)) {
+      throw new LinkInputError(`当前已达上限（${MAX_LINKS} 条），请稍后重试`, 403);
+    }
+    return await action();
+  } finally {
+    try {
+      await env.LINKS.delete(reservation);
+    } catch (error) {
+      console.error('Short link reservation cleanup failed', error);
+    }
+  }
+}
+
+function validCode(code) {
+  return typeof code === 'string' && /^[a-zA-Z0-9]{1,12}$/.test(code) && code !== 'admin';
+}
+
+async function unusedCode(env) {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const code = generateShortCode();
+    if (validCode(code) && !await env.LINKS.get(`link:${code}`)) return code;
+  }
+  throw new Error('Could not allocate a short code');
+}
+
+function linkError(error, fallback = '服务暂不可用，请稍后重试') {
+  if (error instanceof LinkInputError) return jsonResponse({ error: error.message }, error.status);
+  console.error('Short link operation failed', error);
+  return jsonResponse({ error: fallback }, 503);
+}
+
+function publicLinkResponse(env, requestUrl, code, data) {
+  return jsonResponse({ shortUrl: `${getShortBase(env, requestUrl)}/${code}`, code,
+    expireAt: data.expireAt, maxVisits: data.maxVisits });
 }
 
 /* ==================== 前台页面 ==================== */
 
-function getFrontendHTML(baseUrl) {
-  // 表单控件 id 也做轻度混淆，与 API key 对应
-  const idExpire = 'f_' + FRONT_EXPIRE_KEY;
-  const idVisits = 'f_' + FRONT_VISITS_KEY;
-
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>短链生成器</title>
-  <script type="module" src="/assets/1017k-ui.js"></script>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    :root { color-scheme: dark; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: #0a0a0a;
-      color: #f2f2f2;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 20px;
-    }
-    .container {
-      width: 100%;
-      max-width: 460px;
-      background: #111;
-      border: 1px solid #242424;
-      border-radius: 12px;
-      padding: 28px;
-    }
-    h1 {
-      color: #f5f5f5;
-      margin-bottom: 24px;
-      font-size: 22px;
-      font-weight: 600;
-    }
-    .form-group { margin-bottom: 18px; }
-    label {
-      display: block;
-      margin-bottom: 7px;
-      color: #a8a8a8;
-      font-size: 13px;
-    }
-    input, select {
-      width: 100%;
-      padding: 11px 12px;
-      border: 1px solid #303030;
-      border-radius: 7px;
-      background: #0b0b0b;
-      color: #f2f2f2;
-      font-size: 14px;
-    }
-    input:focus, select:focus {
-      outline: none;
-      border-color: #666;
-    }
-    input::placeholder { color: #555; }
-    .row { display: flex; gap: 12px; }
-    .row .form-group { flex: 1; }
-    button {
-      width: 100%;
-      padding: 11px;
-      background: #f2f2f2;
-      color: #111;
-      border: 0;
-      border-radius: 7px;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button:hover { background: #dcdcdc; }
-    button:disabled { opacity: .5; cursor: not-allowed; }
-    .result {
-      margin-top: 18px;
-      padding: 14px;
-      background: #171717;
-      border: 1px solid #292929;
-      border-radius: 7px;
-      display: none;
-    }
-    .result.show { display: block; }
-    .result a { color: #ddd; word-break: break-all; }
-    .error {
-      color: #ff7070;
-      margin-top: 10px;
-      font-size: 13px;
-      display: none;
-    }
-    .error.show { display: block; }
-    .admin-link { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin-top: 18px; }
-    .admin-link a {
-      color: #777;
-      font-size: 13px;
-      text-decoration: none;
-    }
-    .admin-link a:hover { color: #ddd; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <h1>短链</h1>
-    
-    <form id="form">
-      <div class="form-group">
-        <label>链接</label>
-        <input type="url" id="url" placeholder="https://example.com" required>
-      </div>
-      
-      <div class="row">
-        <div class="form-group">
-          <label>有效期</label>
-          <select id="${idExpire}">
-            <option value="1">1 天</option>
-            <option value="3">3 天</option>
-            <option value="7" selected>7 天</option>
-          </select>
-        </div>
-        <div class="form-group">
-          <label>次数</label>
-          <select id="${idVisits}">
-            <option value="1">1 次</option>
-            <option value="5">5 次</option>
-            <option value="10">10 次</option>
-            <option value="50">50 次</option>
-            <option value="100" selected>100 次</option>
-          </select>
-        </div>
-      </div>
-      
-      <button type="submit" id="btn">生成</button>
-    </form>
-    
-    <div class="error" id="error"></div>
-    <div class="result" id="result">
-      
-      <a id="shortUrl" href="#" target="_blank"></a>
-      <div style="margin-top:12px;">
-        <button type="button" onclick="copyUrl()" style="padding:8px 16px;font-size:13px;width:auto;">复制</button>
-      </div>
-    </div>
-    
-    <div class="admin-link">
-      <key1017-account theme="dark" compact return-to="/admin"></key1017-account>
-      <a href="/admin">管理后台</a>
-    </div>
-  </div>
-
-  <script>
-    const form = document.getElementById('form');
-    const btn = document.getElementById('btn');
-    const errorEl = document.getElementById('error');
-    const resultEl = document.getElementById('result');
-    const shortUrlEl = document.getElementById('shortUrl');
-
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      errorEl.classList.remove('show');
-      resultEl.classList.remove('show');
-      btn.disabled = true;
-      btn.textContent = '生成中...';
-
-      try {
-        const payload = {
-          url: document.getElementById('url').value.trim()
-        };
-        // 使用混淆后的参数名，避免简单构造请求绕过前端限制
-        payload['${FRONT_EXPIRE_KEY}'] = parseInt(document.getElementById('${idExpire}').value);
-        payload['${FRONT_VISITS_KEY}'] = parseInt(document.getElementById('${idVisits}').value);
-
-        const res = await fetch('/api/create', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || '创建失败');
-
-        shortUrlEl.href = data.shortUrl;
-        shortUrlEl.textContent = data.shortUrl;
-        resultEl.classList.add('show');
-      } catch (err) {
-        errorEl.textContent = err.message;
-        errorEl.classList.add('show');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '生成短链';
-      }
-    });
-
-    function copyUrl() {
-      navigator.clipboard.writeText(shortUrlEl.textContent).then(() => {
-        alert('已复制到剪贴板');
-      });
-    }
-  </script>
-</body>
-</html>`;
-}
-
 async function handleFrontend(request, env) {
   const url = new URL(request.url);
-  
-  // API: 创建短链（前台限制）
-  if (url.pathname === '/api/create' && request.method === 'POST') {
-    try {
-      const body = await request.json();
-      // 支持混淆 key，同时兼容旧 key（防止遗漏），但最终都会被服务端 clamp
-      const longUrl = body.url;
-      const rawExpire = body[FRONT_EXPIRE_KEY] ?? body.expireDays ?? 7;
-      const rawVisits = body[FRONT_VISITS_KEY] ?? body.maxVisits ?? 100;
-
-      if (!longUrl || !/^https?:\/\/.+/i.test(longUrl)) {
-        return jsonResponse({ error: '请输入有效的 URL（需以 http:// 或 https:// 开头）' }, 400);
-      }
-
-      // 前台强制限制（服务端 clamp，无法通过改参数绕过）
-      const days = Math.min(Math.max(1, parseInt(rawExpire) || 7), MAX_EXPIRE_DAYS);
-      const visits = Math.min(Math.max(1, parseInt(rawVisits) || 100), MAX_VISITS);
-
-      // 检查总数量
-      const count = await countLinks(env);
-      if (count >= MAX_LINKS) {
-        return jsonResponse({ error: `当前已达上限（${MAX_LINKS} 条），请联系管理员清理` }, 403);
-      }
-
-      // 生成唯一短码
-      let code, exists;
-      do {
-        code = generateShortCode();
-        exists = await env.LINKS.get(`link:${code}`);
-      } while (exists);
-
-      const now = Date.now();
-      const expireAt = now + days * 24 * 60 * 60 * 1000;
-
-      const data = {
-        url: longUrl,
-        createdAt: now,
-        expireAt,
-        maxVisits: visits,
-        visits: 0,
-        createdBy: 'frontend'
-      };
-
-      await env.LINKS.put(`link:${code}`, JSON.stringify(data), {
-        expirationTtl: Math.ceil((expireAt - now) / 1000) + 3600 // 多留1小时缓冲
-      });
-
-      const base = getShortBase(env, url);
-      const shortUrl = `${base}/${code}`;
-      return jsonResponse({ shortUrl, code, expireAt, maxVisits: visits });
-    } catch (e) {
-      return jsonResponse({ error: e.message || '服务器错误' }, 500);
-    }
-  }
-
-  // 非 POST /api/create 的其它路径（主要是 /）返回前台页面
   if (url.pathname === '/' || url.pathname === '') {
-    return htmlResponse(getFrontendHTML(url.origin));
+    return htmlResponse(getFrontendHTML());
   }
+  if (request.method !== 'POST') return jsonResponse({ error: 'Method Not Allowed' }, 405);
+  try {
+    if (url.pathname === '/api/create-ticket') {
+      const body = await readJsonObject(request, ['url', 'expireDays', 'maxVisits']);
+      const policy = validatePublicPolicy(body);
+      const code = await unusedCode(env);
+      return jsonResponse({ ticket: await issueTicket(env, policy, code) });
+    }
 
-  // 误访问 /api/create 用 GET 等方法
-  return jsonResponse({ error: 'Method Not Allowed' }, 405);
+    const body = await readJsonObject(request, ['url', 'ticket']);
+    const policy = await verifyTicket(env, body.ticket, normalizeUrl(body.url));
+    const code = policy.code;
+    const storageKey = `link:${code}`;
+    const usedKey = `ticket-used:${policy.nonce}`;
+    const existing = await env.LINKS.get(storageKey, 'json');
+    if (existing) {
+      // Retries of the same credential return the existing short URL. They
+      // never create another URL, extend its expiry or reset its visit count.
+      if (existing.ticketNonce === policy.nonce && existing.url === policy.url &&
+          existing.expireAt === policy.expireAt && existing.maxVisits === policy.maxVisits) {
+        return publicLinkResponse(env, url, code, existing);
+      }
+      throw new LinkInputError('短码已被占用，请重新生成', 409);
+    }
+    if (await env.LINKS.get(usedKey)) throw new LinkInputError('生成凭证已使用，请重新提交', 409);
+    return await withCapacity(env, code, async () => {
+      const current = await env.LINKS.get(storageKey, 'json');
+      if (current) {
+        if (current.ticketNonce === policy.nonce && current.url === policy.url &&
+            current.expireAt === policy.expireAt && current.maxVisits === policy.maxVisits) {
+          return publicLinkResponse(env, url, code, current);
+        }
+        throw new LinkInputError('短码已被占用，请重新生成', 409);
+      }
+      if (await env.LINKS.get(usedKey)) throw new LinkInputError('生成凭证已使用，请重新提交', 409);
+      const now = Date.now();
+      if (policy.ticketExpires <= now) throw new LinkInputError('生成凭证已过期，请重新提交');
+      // KV is eventually consistent, so a ticket always targets the same key
+      // even if multiple requests race. Its expiry is fixed at issuance.
+      await env.LINKS.put(usedKey, code, { expirationTtl: Math.max(60, Math.ceil((policy.ticketExpires - now) / 1000) + 60) });
+      const data = {
+        url: policy.url, createdAt: policy.issuedAt, expireAt: policy.expireAt,
+        maxVisits: policy.maxVisits, visits: 0, createdBy: 'frontend', ticketNonce: policy.nonce
+      };
+      await env.LINKS.put(storageKey, JSON.stringify(data), {
+        expirationTtl: Math.ceil((policy.expireAt - now) / 1000) + 3600
+      });
+      return publicLinkResponse(env, url, code, data);
+    });
+  } catch (error) {
+    return linkError(error, '生成失败，请稍后重试');
+  }
 }
 
 /* ==================== 短链跳转 ==================== */
 
 async function handleRedirect(request, env, code) {
   if (!code || !/^[a-zA-Z0-9]+$/.test(code)) {
-    return htmlResponse('<h1>404 - 链接不存在</h1>', 404);
+    return htmlResponse(getUnavailableHTML('链接不存在', '请检查分享地址是否完整。'), 404);
   }
 
   const key = `link:${code}`;
   const raw = await env.LINKS.get(key);
   if (!raw) {
-    return htmlResponse('<h1>404 - 链接不存在或已失效</h1>', 404);
+    return htmlResponse(getUnavailableHTML('链接已失效', '链接不存在或已被删除，请联系分享者获取新的链接。'), 404);
   }
 
   let data;
   try {
     data = JSON.parse(raw);
   } catch {
-    return htmlResponse('<h1>404 - 链接数据异常</h1>', 404);
+    return htmlResponse(getUnavailableHTML('链接暂不可用', '链接数据异常，请联系分享者。'), 404);
   }
 
   const now = Date.now();
 
   // 检查过期
-  if (data.expireAt && now > data.expireAt) {
+  if (data.expireAt && now >= data.expireAt) {
     await env.LINKS.delete(key);
-    return htmlResponse('<h1>链接已过期</h1>', 410);
+    return htmlResponse(getUnavailableHTML('链接已过期', '该链接已超过设定的有效期，请联系分享者。'), 410);
   }
 
   // 检查访问次数
   if (data.maxVisits > 0 && data.visits >= data.maxVisits) {
     await env.LINKS.delete(key);
-    return htmlResponse('<h1>链接访问次数已用尽</h1>', 410);
+    return htmlResponse(getUnavailableHTML('访问次数已用尽', '请联系分享者获取新的链接。'), 410);
   }
 
   // 增加访问次数
   data.visits = (data.visits || 0) + 1;
   const ttl = data.expireAt ? Math.ceil((data.expireAt - now) / 1000) + 3600 : undefined;
-  await env.LINKS.put(key, JSON.stringify(data), ttl ? { expirationTtl: ttl } : undefined);
+  try {
+    await env.LINKS.put(key, JSON.stringify(data), ttl ? { expirationTtl: ttl } : undefined);
+  } catch (error) {
+    console.error('Visit could not be recorded', error);
+    return htmlResponse(getUnavailableHTML('访问暂时繁忙', '请稍后重试该链接。'), 503);
+  }
 
   // 达到上限后删除
   if (data.maxVisits > 0 && data.visits >= data.maxVisits) {
     await env.LINKS.delete(key);
   }
 
-  return Response.redirect(data.url, 302);
-}
-
-function getSignedOutHTML() {
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>已退出登录</title>
-  <script type="module" src="/assets/1017k-ui.js"></script>
-  <style>
-    :root { color-scheme: dark; }
-    body {
-      margin: 0; min-height: 100vh; display: grid; place-items: center;
-      padding: 20px; box-sizing: border-box; background: #0a0a0a;
-      color: #f2f2f2; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-    main { width: 100%; max-width: 340px; box-sizing: border-box; text-align: center;
-      padding: 24px; background: #111; border: 1px solid #242424; border-radius: 10px; }
-    h1 { font-size: 20px; margin: 0 0 20px; }
-    .actions { display: flex; flex-direction: column; gap: 16px; align-items: center; }
-    a { color: #ddd; }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>已退出短链应用</h1>
-    <div class="actions">
-      <key1017-login-button theme="dark" return-to="/admin"></key1017-login-button>
-      <a href="/">返回首页</a>
-    </div>
-  </main>
-</body>
-</html>`;
-}
-
-/* ==================== 后台管理 ==================== */
-
-function escapeHTML(value) {
-  return String(value).replace(/[&<>"']/g, char => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  }[char]));
-}
-
-function getAdminDashboardHTML(links, baseUrl) {
-  const rows = links.map(l => {
-    const expireStr = l.expireAt ? new Date(l.expireAt).toLocaleString('zh-CN') : '永久';
-    const remaining = l.maxVisits > 0 ? `${l.visits || 0} / ${l.maxVisits}` : `${l.visits || 0} / 无限制`;
-    const status = (l.expireAt && Date.now() > l.expireAt) || (l.maxVisits > 0 && (l.visits || 0) >= l.maxVisits)
-      ? '<span style="color:#ff7070">失效</span>'
-      : '<span style="color:#8fd18f">有效</span>';
-    return `<tr>
-      <td><a href="${baseUrl}/${l.code}" target="_blank">${l.code}</a></td>
-      <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHTML(l.url)}">${escapeHTML(l.url)}</td>
-      <td>${remaining}</td>
-      <td>${expireStr}</td>
-      <td>${status}</td>
-      <td>
-        <button onclick="editLink('${l.code}')" style="padding:4px 8px;font-size:12px;margin-right:4px;">编辑</button>
-        <button onclick="deleteLink('${l.code}')" style="padding:4px 8px;font-size:12px;background:#241414;color:#ff8a8a;">删除</button>
-      </td>
-    </tr>`;
-  }).join('');
-
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>短链管理后台</title>
-  <script type="module" src="/assets/1017k-ui.js"></script>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    :root { color-scheme: dark; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: #0a0a0a;
-      color: #e8e8e8;
-      padding: 24px;
-    }
-    .header {
-      max-width: 1200px;
-      margin: 0 auto 18px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-    h1 { font-size: 20px; font-weight: 600; }
-    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .btn {
-      padding: 8px 12px;
-      border: 1px solid #303030;
-      border-radius: 6px;
-      cursor: pointer;
-      font-size: 13px;
-      background: #171717;
-      color: #ddd;
-    }
-    .btn:hover { background: #222; }
-    table {
-      width: 100%;
-      max-width: 1200px;
-      margin: 0 auto;
-      border-collapse: collapse;
-      background: #111;
-      border: 1px solid #242424;
-      border-radius: 8px;
-      overflow: hidden;
-    }
-    th, td {
-      padding: 11px 14px;
-      text-align: left;
-      border-bottom: 1px solid #222;
-      font-size: 13px;
-    }
-    th { background: #151515; color: #999; font-weight: 500; }
-    tr:hover { background: #171717; }
-    td a { color: #ddd; }
-    .modal {
-      display: none;
-      position: fixed;
-      inset: 0;
-      background: rgba(0,0,0,.72);
-      align-items: center;
-      justify-content: center;
-      z-index: 100;
-    }
-    .modal.show { display: flex; }
-    .modal-content {
-      background: #111;
-      border: 1px solid #2a2a2a;
-      padding: 24px;
-      border-radius: 10px;
-      width: 90%;
-      max-width: 460px;
-    }
-    .modal-content h3 { margin-bottom: 18px; font-size: 18px; }
-    .form-group { margin-bottom: 14px; }
-    .form-group label { display: block; margin-bottom: 6px; font-size: 12px; color: #999; }
-    .form-group input, .form-group select {
-      width: 100%;
-      padding: 10px;
-      border: 1px solid #303030;
-      border-radius: 6px;
-      background: #0b0b0b;
-      color: #eee;
-      font-size: 13px;
-    }
-    .modal-actions { display: flex; gap: 8px; margin-top: 18px; }
-    .modal-actions button { flex: 1; padding: 10px; }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div>
-      <h1>管理后台</h1>
-    </div>
-    <div class="header-actions">
-      <button class="btn" onclick="showCreateModal()">新建</button>
-      <button class="btn" style="background:#95a5a6;" onclick="location.href='/'">首页</button>
-      <key1017-account theme="dark" compact return-to="/admin"></key1017-account>
-    </div>
-  </div>
-
-  <table>
-    <thead>
-      <tr>
-        <th>短码</th>
-        <th>原始链接</th>
-        <th>次数</th>
-        <th>过期</th>
-        <th>状态</th>
-        <th>操作</th>
-      </tr>
-    </thead>
-    <tbody>
-      ${rows || '<tr><td colspan="6" style="text-align:center;color:#999;">暂无数据</td></tr>'}
-    </tbody>
-  </table>
-
-  <!-- 新建/编辑弹窗 -->
-  <div class="modal" id="modal">
-    <div class="modal-content">
-      <h3 id="modalTitle">新建短链</h3>
-      <form id="linkForm">
-        <input type="hidden" id="editCode">
-        <div class="form-group">
-          <label>链接</label>
-          <input type="url" id="mUrl" required placeholder="https://example.com">
-        </div>
-        <div class="form-group">
-          <label>短码</label>
-          <input type="text" id="mCode" placeholder="留空自动生成" pattern="[a-zA-Z0-9]{1,12}">
-        </div>
-        <div class="form-group">
-          <label>有效天数</label>
-          <input type="number" id="mExpire" min="0" value="7">
-        </div>
-        <div class="form-group">
-          <label>次数上限</label>
-          <input type="number" id="mVisits" min="0" value="100">
-        </div>
-        <div class="modal-actions">
-          <button type="button" class="btn" style="background:#171717;color:#aaa;" onclick="closeModal()">取消</button>
-          <button type="submit" class="btn">保存</button>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <script>
-    const MAX_LINKS = ${MAX_LINKS};
-
-    async function authenticatedPost(path, body) {
-      const csrf = await fetch('/auth/csrf', { cache: 'no-store' });
-      if (!csrf.ok) return csrf;
-      const { data } = await csrf.json();
-      return fetch(path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': data.csrfToken },
-        body: body === undefined ? undefined : JSON.stringify(body)
-      });
-    }
-
-    function showCreateModal() {
-      document.getElementById('modalTitle').textContent = '新建短链';
-      document.getElementById('editCode').value = '';
-      document.getElementById('mUrl').value = '';
-      document.getElementById('mCode').value = '';
-      document.getElementById('mCode').disabled = false;
-      document.getElementById('mExpire').value = 7;
-      document.getElementById('mVisits').value = 100;
-      document.getElementById('modal').classList.add('show');
-    }
-
-    function editLink(code) {
-      fetch('/admin/api/link?code=' + code)
-        .then(r => r.json())
-        .then(data => {
-          if (data.error) return alert(data.error?.message || data.error);
-          document.getElementById('modalTitle').textContent = '编辑短链';
-          document.getElementById('editCode').value = code;
-          document.getElementById('mUrl').value = data.url;
-          document.getElementById('mCode').value = code;
-          document.getElementById('mCode').disabled = true;
-          document.getElementById('mExpire').value = data.expireAt
-            ? Math.max(0, Math.ceil((data.expireAt - Date.now()) / 86400000))
-            : 0;
-          document.getElementById('mVisits').value = data.maxVisits || 0;
-          document.getElementById('modal').classList.add('show');
-        });
-    }
-
-    function closeModal() {
-      document.getElementById('modal').classList.remove('show');
-    }
-
-    document.getElementById('linkForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const editCode = document.getElementById('editCode').value;
-      const body = {
-        url: document.getElementById('mUrl').value.trim(),
-        code: document.getElementById('mCode').value.trim() || undefined,
-        expireDays: parseInt(document.getElementById('mExpire').value) || 0,
-        maxVisits: parseInt(document.getElementById('mVisits').value) || 0
-      };
-
-      const url = editCode ? '/admin/api/update' : '/admin/api/create';
-      if (editCode) body.code = editCode;
-
-      const res = await authenticatedPost(url, body);
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.error?.message || data.error || '操作失败');
-        return;
-      }
-      location.reload();
-    });
-
-    async function deleteLink(code) {
-      if (!confirm('确定删除短链 ' + code + ' 吗？')) return;
-      const res = await authenticatedPost('/admin/api/delete', { code });
-      if (res.ok) location.reload();
-      else {
-        const data = await res.json();
-        alert(data.error?.message || data.error || '删除失败');
-      }
-    }
-
-  </script>
-</body>
-</html>`;
+  try {
+    return Response.redirect(normalizeUrl(data.url), 302);
+  } catch {
+    return htmlResponse(getUnavailableHTML('链接暂不可用', '原始链接无效，请联系分享者。'), 404);
+  }
 }
 
 async function handleAdmin(request, env, path, key) {
@@ -743,6 +311,7 @@ async function handleAdmin(request, env, path, key) {
   const page = (path === '/admin' || path === '/admin/') && request.method === 'GET';
   const permissions = {
     'GET /admin/api/link': 'links.read',
+    'GET /admin/api/list': 'links.read',
     'POST /admin/api/create': 'links.create',
     'POST /admin/api/update': 'links.update',
     'POST /admin/api/delete': 'links.delete'
@@ -759,33 +328,25 @@ async function handleAdmin(request, env, path, key) {
   // API
   if (path === '/admin/api/create' && request.method === 'POST') {
     try {
-      const body = await request.json();
-      const { url: longUrl, code: customCode, expireDays = 0, maxVisits = 0 } = body;
-
-      if (!longUrl || !/^https?:\/\/.+/i.test(longUrl)) {
-        return jsonResponse({ error: '请输入有效的 URL' }, 400);
-      }
-
-      const count = await countLinks(env);
-      if (count >= MAX_LINKS) {
-        return jsonResponse({ error: `已达上限 ${MAX_LINKS} 条` }, 403);
-      }
+      const body = await readJsonObject(request, ['url', 'code', 'expireDays', 'maxVisits']);
+      const longUrl = normalizeUrl(body.url);
+      const customCode = body.code;
+      const expireDays = adminInteger(body.expireDays, '有效天数');
+      const maxVisits = adminInteger(body.maxVisits, '访问次数');
 
       let code = customCode;
       if (code) {
-        if (!/^[a-zA-Z0-9]{1,12}$/.test(code)) {
-          return jsonResponse({ error: '短码只能是1-12位字母数字' }, 400);
+        if (!validCode(code)) {
+          return jsonResponse({ error: '短码只能是 1–12 位字母或数字，且不可使用 admin' }, 400);
         }
         const exists = await env.LINKS.get(`link:${code}`);
         if (exists) return jsonResponse({ error: '短码已存在' }, 400);
       } else {
-        do {
-          code = generateShortCode();
-        } while (await env.LINKS.get(`link:${code}`));
+        code = await unusedCode(env);
       }
 
       const now = Date.now();
-      const expireAt = expireDays > 0 ? now + expireDays * 24 * 60 * 60 * 1000 : null;
+      const expireAt = expiresForDays(expireDays, now);
 
       const data = {
         url: longUrl,
@@ -797,20 +358,24 @@ async function handleAdmin(request, env, path, key) {
       };
 
       const options = expireAt ? { expirationTtl: Math.ceil((expireAt - now) / 1000) + 3600 } : {};
-      await env.LINKS.put(`link:${code}`, JSON.stringify(data), options);
-
-      return jsonResponse({ shortUrl: `${base}/${code}`, code });
+      return await withCapacity(env, code, async () => {
+        if (await env.LINKS.get(`link:${code}`)) throw new LinkInputError('短码已存在', 409);
+        await env.LINKS.put(`link:${code}`, JSON.stringify(data), options);
+        return jsonResponse({ shortUrl: `${base}/${code}`, code });
+      });
     } catch (e) {
-      return jsonResponse({ error: e.message }, 500);
+      return linkError(e);
     }
   }
 
   if (path === '/admin/api/update' && request.method === 'POST') {
     try {
-      const body = await request.json();
-      const { code, url: longUrl, expireDays = 0, maxVisits = 0 } = body;
-
-      if (!code) return jsonResponse({ error: '缺少短码' }, 400);
+      const body = await readJsonObject(request, ['code', 'url', 'expireDays', 'maxVisits', 'keepExpiry']);
+      const { code, keepExpiry = false } = body;
+      if (!validCode(code)) return jsonResponse({ error: '无效短码' }, 400);
+      const longUrl = body.url === undefined ? undefined : normalizeUrl(body.url);
+      const expireDays = adminInteger(body.expireDays, '有效天数');
+      const maxVisits = adminInteger(body.maxVisits, '访问次数');
 
       const key = `link:${code}`;
       const raw = await env.LINKS.get(key);
@@ -818,7 +383,7 @@ async function handleAdmin(request, env, path, key) {
 
       const old = JSON.parse(raw);
       const now = Date.now();
-      const expireAt = expireDays > 0 ? now + expireDays * 24 * 60 * 60 * 1000 : null;
+      const expireAt = keepExpiry === true ? old.expireAt : expiresForDays(expireDays, now);
 
       const data = {
         ...old,
@@ -827,37 +392,39 @@ async function handleAdmin(request, env, path, key) {
         maxVisits: maxVisits || 0
       };
 
-      const options = expireAt ? { expirationTtl: Math.ceil((expireAt - now) / 1000) + 3600 } : {};
+      const options = expireAt ? { expirationTtl: Math.max(60, Math.ceil((expireAt - now) / 1000) + 3600) } : {};
       await env.LINKS.put(key, JSON.stringify(data), options);
 
       return jsonResponse({ ok: true });
     } catch (e) {
-      return jsonResponse({ error: e.message }, 500);
+      return linkError(e);
     }
   }
 
   if (path === '/admin/api/delete' && request.method === 'POST') {
     try {
-      const { code } = await request.json();
-      if (!code) return jsonResponse({ error: '缺少短码' }, 400);
+      const { code } = await readJsonObject(request, ['code']);
+      if (!validCode(code)) return jsonResponse({ error: '无效短码' }, 400);
       await env.LINKS.delete(`link:${code}`);
       return jsonResponse({ ok: true });
     } catch (e) {
-      return jsonResponse({ error: e.message }, 500);
+      return linkError(e);
     }
   }
 
   if (path === '/admin/api/link' && request.method === 'GET') {
     const code = url.searchParams.get('code');
-    if (!code) return jsonResponse({ error: '缺少短码' }, 400);
+    if (!validCode(code)) return jsonResponse({ error: '无效短码' }, 400);
     const raw = await env.LINKS.get(`link:${code}`);
     if (!raw) return jsonResponse({ error: '不存在' }, 404);
-    return jsonResponse(JSON.parse(raw));
+    const { ticketNonce, ...data } = JSON.parse(raw);
+    return jsonResponse(data);
   }
 
   // 后台页面
   const links = await getAllLinks(env);
   // 按创建时间倒序
   links.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  return htmlResponse(getAdminDashboardHTML(links, base));
+  if (path === '/admin/api/list') return jsonResponse({ links });
+  return htmlResponse(getAdminDashboardHTML(links, base, guard.user.permissions, MAX_LINKS));
 }

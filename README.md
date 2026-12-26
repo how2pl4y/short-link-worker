@@ -8,7 +8,7 @@
 - 管理后台：1017K 登录，可无视前台限制创建/编辑/删除
 - 最多同时 100 条短链
 - 过期或次数用尽后自动删除
-- 短码为 3 位英文大小写 + 数字
+- 自动短码为 6 位英文大小写字母或数字
 - 可通过 `SHORT_HOST` 配置短链域名
 
 ## 部署
@@ -72,7 +72,9 @@ id = "YOUR_KV_NAMESPACE_ID_HERE"
 
 ## 使用
 
-**前台** `/`：输入链接，选有效期和次数，生成短链。
+**前台** `/`：输入链接，选有效期和次数，生成短链。页面先向 `/api/create-ticket` 提交 `url`、`expireDays`（1–7）与 `maxVisits`（1–100），再向 `/api/create` 提交原始 `url` 和返回的 `ticket`。Worker 生成短期凭证并绑定网址、有效期、访问次数及生成的短码。重复提交同一凭证会使用同一短码。
+
+凭证使用现有 `TX_SECRET` 派生独立加密密钥。未配置事务密钥时，Worker 在现有 `LINKS` KV 中保存短期随机凭证对应的策略，无需新增 Secret 或资源绑定。有效期及次数由服务端验证，公开与管理创建共用 100 条总量检查，并使用短期 KV 预留记录缓解并发超额。KV 为最终一致性存储，跨地区的并发总量与访问计数无法提供全局原子保证。
 
 **后台** `/admin`：登录后可查看完整短链接、复制、新建（可永久/无次数限制/自定义短码）、编辑、删除。
 
@@ -81,6 +83,9 @@ id = "YOUR_KV_NAMESPACE_ID_HERE"
 ```
 .
 ├── src/worker.js
+├── src/link-policy.js
+├── src/ui.js
+├── src/ui-shared.js
 ├── wrangler.toml
 ├── package.json
 └── README.md
@@ -104,8 +109,8 @@ id = "YOUR_KV_NAMESPACE_ID_HERE"
 
 | 路由 | 角色 | 权限 |
 | --- | --- | --- |
-| `/`、`/api/create`、短链跳转 | 公开 | 原有业务限制 |
-| `/admin`、`GET /admin/api/link` | admin | links.read |
+| `/`、`/api/create-ticket`、`/api/create`、短链跳转 | 公开 | 原有业务限制 |
+| `/admin`、`GET /admin/api/link`、`GET /admin/api/list` | admin | links.read |
 | `POST /admin/api/create` | admin | links.create + CSRF |
 | `POST /admin/api/update` | admin | links.update + CSRF |
 | `POST /admin/api/delete` | admin | links.delete + CSRF |
