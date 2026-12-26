@@ -3,10 +3,10 @@ import { page, resultMarkup, deleteMarkup, signedOut, unavailable, client } from
 const name = '短链生成器';
 const mark = 'link';
 
-export function getFrontendHTML() {
+export function getFrontendHTML({ signedIn = false, canCreate = false, canManage = false } = {}) {
   const content = `<main class="public">
     <section class="intro"><h1>生成短链接</h1><p>把长网址变成易于分享的短链接，按需设置有效期和访问次数。</p></section>
-    <section class="card">
+    ${canCreate ? `<section class="card">
       <form id="form">
         <div class="field"><label for="url">原始链接</label>
           <div class="input-row"><input type="text" inputmode="url" id="url" placeholder="https://example.com" autocomplete="url" required><button type="button" class="ghost" id="paste">粘贴</button></div>
@@ -19,10 +19,15 @@ export function getFrontendHTML() {
         <button class="primary wide" type="submit" id="submit">生成短链</button>
       </form>
       ${resultMarkup()}
-    </section>
-    <p class="notice">需要自定义短码、永久链接或编辑已有短链？<a href="/admin">进入管理后台</a></p>
+    </section>` : `<section class="card center">
+      <h2>${signedIn ? '暂无短链创建权限' : '登录后创建短链'}</h2>
+      <p class="notice">${signedIn ? '请联系 1017K 管理员授予基础短链创建权限。' : '请使用已获得短链应用授权的 1017K 账号登录。'}</p>
+      <div class="actions">${signedIn ? '<a href="/auth/account?section=apps" class="button ghost">查看应用授权</a>' : '<key1017-login-button return-to="/" label="登录 1017K"></key1017-login-button>'}</div>
+    </section>`}
+    ${canManage ? '<p class="notice">需要自定义短码、永久链接或编辑已有短链？<a href="/admin">进入管理后台</a></p>' : ''}
   </main>`;
-  return page({ name, mark, title: '生成短链接', content, script: `(${publicClient})(${client});` });
+  return page({ name, mark, title: '生成短链接', showAdmin: canManage, content,
+    script: canCreate ? `(${publicClient})(${client});` : '' });
 }
 function publicClient(createUI) {
   const { $, post, showError, showResult, date, notify } = createUI();
@@ -54,8 +59,8 @@ function publicClient(createUI) {
     submit.disabled = true;
     submit.textContent = '正在生成…';
     try {
-      const { ticket } = await post('/api/create-ticket', { url, expireDays: Number($('days').value), maxVisits: Number($('visits').value) });
-      const data = await post('/api/create', { url, ticket });
+      const { ticket } = await post('/api/create-ticket', { url, expireDays: Number($('days').value), maxVisits: Number($('visits').value) }, true);
+      const data = await post('/api/create', { url, ticket }, true);
       input.value = url;
       form.hidden = true;
       showResult($('result'), data.shortUrl, '有效至 ' + date(data.expireAt) + ' · 最多访问 ' + data.maxVisits + ' 次', () => {

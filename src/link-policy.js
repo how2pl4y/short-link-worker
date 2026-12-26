@@ -27,7 +27,7 @@ export function validatePublicPolicy(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
       !Number.isSafeInteger(body.expireDays) || body.expireDays < 1 || body.expireDays > MAX_EXPIRE_DAYS ||
       !Number.isSafeInteger(body.maxVisits) || body.maxVisits < 1 || body.maxVisits > MAX_VISITS) {
-    throw new LinkInputError('公开短链最多 7 天、100 次访问');
+    throw new LinkInputError('基础短链最多 7 天、100 次访问');
   }
   return { url: normalizeUrl(body.url), expireDays: body.expireDays, maxVisits: body.maxVisits };
 }
@@ -75,7 +75,6 @@ export async function issueTicket(env, policy, code) {
   };
   const key = await ticketKey(env);
   if (!key) {
-    // Public creation also works before configuring 1017K in local development.
     // The random token points to a server-side policy in the existing KV.
     const token = encode(crypto.getRandomValues(new Uint8Array(32)));
     await env.LINKS.put('policy:' + token, JSON.stringify(payload), { expirationTtl: TICKET_LIFETIME_MS / 1000 });

@@ -1,6 +1,6 @@
 /**
  * Cloudflare Worker 短链生成器
- * 前台：有效期最多7天，访问次数最多100次
+ * 前台：需 1017K 基础创建权限，有效期最多7天，访问次数最多100次
  * 后台：1017K 统一通行证鉴权，无视前台限制，最多同时存在100条短链
  *
  * 环境变量（CF Dashboard → Settings → Variables and Secrets）：
@@ -38,15 +38,18 @@ export default {
       return htmlResponse(getSignedOutHTML());
     }
 
-    // 公开短链与创建入口独立于认证服务。
-    if (path.startsWith('/auth/') || path === '/admin' || path.startsWith('/admin/')) {
+    const frontend = path === '/' || path === '/api/create' || path === '/api/create-ticket';
+    // 短链跳转独立于认证服务，创建及管理入口需要应用授权。
+    if (frontend || path.startsWith('/auth/') || path === '/admin' || path.startsWith('/admin/')) {
       let key;
       try {
         key = create1017Key(env);
       } catch {
         return new Response('认证服务暂不可用', { status: 503, headers: { 'Cache-Control': 'no-store' } });
       }
-      const response = await key.handle(request) || await handleAdmin(request, env, path, key);
+      const response = await key.handle(request) || (frontend
+        ? await handleFrontend(request, env, key)
+        : await handleAdmin(request, env, path, key));
       if (/(?:^|;\s*)admin_token=/.test(request.headers.get('Cookie') || '')) {
         response.headers.append('Set-Cookie', 'admin_token=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0');
       }
@@ -54,14 +57,6 @@ export default {
       return response;
     }
 
-    // 路由分发
-    if (path === '/' || path === '') {
-      return handleFrontend(request, env);
-    }
-    // 修复：/api/create 必须进入前台处理，否则会落到短链跳转逻辑
-    if (path === '/api/create' || path === '/api/create-ticket') {
-      return handleFrontend(request, env);
-    }
     // 短链跳转
     return handleRedirect(request, env, path.slice(1));
   }
@@ -190,12 +185,34 @@ function publicLinkResponse(env, requestUrl, code, data) {
 
 /* ==================== 前台页面 ==================== */
 
-async function handleFrontend(request, env) {
+function basicRole(user) {
+  return ['member', 'user', 'admin'].includes(user.role);
+}
+
+async function handleFrontend(request, env, key) {
   const url = new URL(request.url);
-  if (url.pathname === '/' || url.pathname === '') {
-    return htmlResponse(getFrontendHTML());
+  if (url.pathname === '/') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return jsonResponse({ error: 'Method Not Allowed' }, 405);
+    try {
+      const user = await key.getUser(request);
+      return htmlResponse(getFrontendHTML({
+        signedIn: !!user,
+        canCreate: !!user && basicRole(user) && key.hasPermission(user, 'links.create.basic'),
+        canManage: key.hasRole(user, 'admin') && key.hasPermission(user, 'links.read')
+      }));
+    } catch (error) {
+      if (error instanceof AuthError && error.code === 'forbidden') {
+        return htmlResponse(getFrontendHTML({ signedIn: true }), 403);
+      }
+      return htmlResponse(getUnavailableHTML('认证服务暂不可用', '请稍后重试。'), 503);
+    }
   }
   if (request.method !== 'POST') return jsonResponse({ error: 'Method Not Allowed' }, 405);
+  const guard = await key.requireUser(request, { permission: 'links.create.basic' });
+  if (!guard.ok) return guard.response;
+  if (!basicRole(guard.user) || !(await key.verifyCsrf(request))) {
+    return key.errorResponse(new AuthError('forbidden'));
+  }
   try {
     if (url.pathname === '/api/create-ticket') {
       const body = await readJsonObject(request, ['url', 'expireDays', 'maxVisits']);

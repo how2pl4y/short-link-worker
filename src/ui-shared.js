@@ -147,7 +147,7 @@ const icons = {
 export function icon(name) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
 }
-export function page({ name, mark, title, admin = false, signedOut = false, content, script = '' }) {
+export function page({ name, mark, title, admin = false, showAdmin = admin, signedOut = false, content, script = '' }) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -163,9 +163,9 @@ export function page({ name, mark, title, admin = false, signedOut = false, cont
   <a class="brand" href="/"><span class="mark">${icon(mark)}</span>${name}</a>
   <nav class="nav" aria-label="应用导航">
     <a href="/" ${!admin && !signedOut ? 'aria-current="page"' : ''}>首页</a>
-    <a href="/admin" ${admin ? 'aria-current="page"' : ''}>管理后台</a>
+    ${showAdmin ? `<a href="/admin" ${admin ? 'aria-current="page"' : ''}>管理后台</a>` : ''}
   </nav>
-  ${signedOut ? '' : '<key1017-account label="登录" return-to="/admin"></key1017-account>'}
+  ${signedOut ? '' : `<key1017-account label="登录" return-to="${admin ? '/admin' : '/'}"></key1017-account>`}
 </header>
 ${content}
 <div class="toast" id="toast" role="status" hidden></div>
@@ -196,8 +196,8 @@ export function unavailable(name, mark, title, message) {
 }
 export function signedOut(name, mark) {
   return page({ name, mark, title: '已退出登录', signedOut: true, content: `<main class="public"><section class="card center">
-    <h1>已退出登录</h1><p class="notice">您可以继续使用公开的分享功能，或重新登录管理后台。</p>
-    <div class="actions"><a href="/" class="button ghost">返回首页</a><key1017-login-button return-to="/admin" label="重新登录"></key1017-login-button></div>
+    <h1>已退出登录</h1><p class="notice">重新登录后，可以使用账号获得授权的短链功能。</p>
+    <div class="actions"><a href="/" class="button ghost">返回首页</a><key1017-login-button return-to="/" label="重新登录"></key1017-login-button></div>
   </section></main>` });
 }
 
@@ -217,6 +217,8 @@ export function client() {
     element.hidden = !message;
   }
   function errorMessage(data, fallback) {
+    if (data?.error?.code === 'unauthenticated') return '登录已失效，请重新登录';
+    if (data?.error?.code === 'forbidden') return '没有操作权限或安全校验失败，请刷新页面后重试';
     return typeof data?.error === 'string' ? data.error : data?.error?.message || fallback;
   }
   async function request(path, options) {
