@@ -1,6 +1,6 @@
 /**
  * Cloudflare Worker 短链生成器
- * 前台：需 1017K 基础创建权限，有效期最多7天，访问次数最多100次
+ * 前台：1017K user / admin 组可创建，有效期最多7天，访问次数最多100次
  * 后台：1017K 统一通行证鉴权，无视前台限制，最多同时存在100条短链
  *
  * 环境变量（CF Dashboard → Settings → Variables and Secrets）：
@@ -185,8 +185,17 @@ function publicLinkResponse(env, requestUrl, code, data) {
 
 /* ==================== 前台页面 ==================== */
 
-function basicRole(user) {
-  return ['member', 'user', 'admin'].includes(user.role);
+// 标准权限组来自已验证的 1017K 会话，功能权限由本应用定义。
+const GROUP_PERMISSIONS = {
+  admin: ['links.create.basic', 'links.read', 'links.create', 'links.update', 'links.delete'],
+  user: ['links.create.basic'],
+  guest: []
+};
+
+function permissionsFor(user) {
+  return user && Object.hasOwn(GROUP_PERMISSIONS, user.role)
+    ? GROUP_PERMISSIONS[user.role]
+    : GROUP_PERMISSIONS.guest;
 }
 
 async function handleFrontend(request, env, key) {
@@ -195,22 +204,23 @@ async function handleFrontend(request, env, key) {
     if (request.method !== 'GET' && request.method !== 'HEAD') return jsonResponse({ error: 'Method Not Allowed' }, 405);
     try {
       const user = await key.getUser(request);
+      const permissions = permissionsFor(user);
       return htmlResponse(getFrontendHTML({
         signedIn: !!user,
-        canCreate: !!user && basicRole(user) && key.hasPermission(user, 'links.create.basic'),
-        canManage: key.hasRole(user, 'admin') && key.hasPermission(user, 'links.read')
+        canCreate: permissions.includes('links.create.basic'),
+        canManage: permissions.includes('links.read')
       }));
     } catch (error) {
       if (error instanceof AuthError && error.code === 'forbidden') {
-        return htmlResponse(getFrontendHTML({ signedIn: true }), 403);
+        return htmlResponse(getFrontendHTML({ signedIn: true }));
       }
       return htmlResponse(getUnavailableHTML('认证服务暂不可用', '请稍后重试。'), 503);
     }
   }
   if (request.method !== 'POST') return jsonResponse({ error: 'Method Not Allowed' }, 405);
-  const guard = await key.requireUser(request, { permission: 'links.create.basic' });
+  const guard = await key.requireUser(request);
   if (!guard.ok) return guard.response;
-  if (!basicRole(guard.user) || !(await key.verifyCsrf(request))) {
+  if (!permissionsFor(guard.user).includes('links.create.basic') || !(await key.verifyCsrf(request))) {
     return key.errorResponse(new AuthError('forbidden'));
   }
   try {
@@ -336,8 +346,12 @@ async function handleAdmin(request, env, path, key) {
   const permission = page ? 'links.read' : permissions[request.method + ' ' + path];
   if (!permission) return jsonResponse({ error: 'Not Found' }, 404);
 
-  const guard = await key.requireUser(request, { role: 'admin', permission, mode: page ? 'page' : 'api' });
+  const guard = await key.requireUser(request, { mode: page ? 'page' : 'api' });
   if (!guard.ok) return guard.response;
+  const effectivePermissions = permissionsFor(guard.user);
+  if (!effectivePermissions.includes(permission)) {
+    return key.errorResponse(new AuthError('forbidden'));
+  }
   if (request.method === 'POST' && !(await key.verifyCsrf(request))) {
     return key.errorResponse(new AuthError('forbidden'));
   }
@@ -443,5 +457,5 @@ async function handleAdmin(request, env, path, key) {
   // 按创建时间倒序
   links.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   if (path === '/admin/api/list') return jsonResponse({ links });
-  return htmlResponse(getAdminDashboardHTML(links, base, guard.user.permissions, MAX_LINKS));
+  return htmlResponse(getAdminDashboardHTML(links, base, effectivePermissions, MAX_LINKS));
 }

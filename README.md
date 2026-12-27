@@ -4,8 +4,8 @@
 
 ## 功能
 
-- 前台创建：1017K 登录并获得基础创建权限，有效期最长 7 天，访问次数最多 100 次
-- 管理后台：应用管理员按授权查看、创建、编辑和删除短链，管理创建可使用自定义短码和更高限额
+- 前台创建：1017K 普通用户组（`user`）和管理员组（`admin`），有效期最长 7 天，访问次数最多 100 次
+- 管理后台：1017K 管理员组可查看、创建、编辑和删除短链，管理创建可使用自定义短码和更高限额
 - 已分享的短链支持匿名访问
 - 最多同时 100 条短链
 - 过期或次数用尽后自动删除
@@ -73,11 +73,11 @@ id = "YOUR_KV_NAMESPACE_ID_HERE"
 
 ## 使用
 
-**前台** `/`：登录获得应用权限后，输入链接，选有效期和次数，生成短链。页面先向 `/api/create-ticket` 提交 `url`、`expireDays`（1–7）与 `maxVisits`（1–100），再向 `/api/create` 提交原始 `url` 和返回的 `ticket`。两个接口均校验 1017K 会话、基础创建权限和 CSRF。Worker 生成短期凭证并绑定网址、有效期、访问次数及生成的短码。重复提交同一凭证会使用同一短码。
+**前台** `/`：登录并属于 `user` 或 `admin` 权限组后，输入链接，选有效期和次数，生成短链。页面先向 `/api/create-ticket` 提交 `url`、`expireDays`（1–7）与 `maxVisits`（1–100），再向 `/api/create` 提交原始 `url` 和返回的 `ticket`。两个接口均校验 1017K 会话、权限组映射的基础创建权限和 CSRF。Worker 生成短期凭证并绑定网址、有效期、访问次数及生成的短码。重复提交同一凭证会使用同一短码。
 
 凭证使用现有 `TX_SECRET` 派生独立加密密钥。有效期及次数由服务端验证，基础与管理创建共用 100 条总量检查，并使用短期 KV 预留记录缓解并发超额。KV 为最终一致性存储，跨地区的并发总量与访问计数无法提供全局原子保证。
 
-**后台** `/admin`：具有 `admin` 应用角色和 `links.read` 权限的账号可查看完整短链接、复制。新建（可永久/无次数限制/自定义短码）、编辑、删除分别需要对应权限。
+**后台** `/admin`：属于 `admin` 权限组的账号可查看、复制、新建（可永久/无次数限制/自定义短码）、编辑和删除全部短链。
 
 ## 项目结构
 
@@ -92,9 +92,11 @@ id = "YOUR_KV_NAMESPACE_ID_HERE"
 └── README.md
 ```
 
+使用 Node.js 22.15 或更新版本运行 `npm test`，在内存模拟 1017K 和 KV 的环境中验证权限组、CSRF、基础创建和管理接口。
+
 ## 安全建议
 
-1. 通过 1017K 中心授予应用角色与权限。
+1. 通过 1017K 中心授予应用权限组。
 2. 将 `APP_SECRET`、`TX_SECRET` 设为独立的运行时 Secret。
 3. 设置 `SHORT_HOST` 为正式域名。
 
@@ -108,28 +110,30 @@ id = "YOUR_KV_NAMESPACE_ID_HERE"
 - 认证中心：https://key.10171017.xyz
 - Service Binding：`AUTH` → `1017-key` / `AuthService`
 
-| 路由 | 角色 | 权限 |
+| 路由 | 权限组 | 应用内功能权限与业务校验 |
 | --- | --- | --- |
-| `/`、短链跳转 | 公开 | 首页按账号权限显示创建入口，短链访问按原有业务限制 |
-| `POST /api/create-ticket`、`POST /api/create` | member / user / admin | links.create.basic + CSRF（最长 7 天、最多 100 次） |
-| `/admin`、`GET /admin/api/link`、`GET /admin/api/list` | admin | links.read |
-| `POST /admin/api/create` | admin | links.create + CSRF |
-| `POST /admin/api/update` | admin | links.update + CSRF |
-| `POST /admin/api/delete` | admin | links.delete + CSRF |
+| `GET /`、`GET /signed-out`、`/assets/1017k-ui.js` | 公开 | 首页按有效权限组显示创建和管理入口 |
+| 短链跳转 | 公开 | 校验短链存在、有效期和访问次数 |
+| `/auth/*` | 由 SDK 管理 | 校验会话、回调事务、CSRF 等认证要求 |
+| `POST /api/create-ticket`、`POST /api/create` | `user`、`admin` | `links.create.basic` + CSRF，最长 7 天、最多 100 次访问、总量上限 100 条 |
+| `/admin`、`GET /admin/api/link`、`GET /admin/api/list` | `admin` | `links.read`，可查看共享短链 |
+| `POST /admin/api/create` | `admin` | `links.create` + CSRF，校验网址、短码、有效期、访问次数和总量 |
+| `POST /admin/api/update` | `admin` | `links.update` + CSRF，校验网址、短码、有效期及访问次数 |
+| `POST /admin/api/delete` | `admin` | `links.delete` + CSRF，校验短码 |
 
 首页和后台使用同版本 `1017k-ui.js` 的账号组件，支持统一登录、头像、账号菜单和退出登录。退出本应用后访问公开的 `/signed-out` 页面。
 
 后台短链是共享的应用数据。账号身份和授权由中心实时验证，旧密码和旧 Cookie 已退出鉴权流程。
 
-### 在 1017K 分别授权用户和管理员
+### 在 1017K 管理权限组
 
-中心管理员打开 https://key.10171017.xyz/account/admin ，找到应用标识为 `short-link` 的服务，展开「授予或更新用户权限」。填写实际用户名、应用角色与权限字符串（逗号分隔，不加空格）。
+中心管理员打开 https://key.10171017.xyz/account/admin ，找到应用标识为 `short-link` 的服务，展开「授予或更新用户权限」，填写实际用户名和标准权限组。标准组的详细权限字段可留空，功能权限由 Worker 内的 `GROUP_PERMISSIONS` 映射。
 
-| 授权对象 | 应用角色 | 应用权限 |
+| 授权对象 | 权限组 | 功能权限（应用端自动映射） |
 | --- | --- | --- |
-| 普通用户 | `member`（也支持 `user`） | `links.create.basic` |
-| 只读管理员 | `admin` | `links.read` |
-| 完整权限管理员 | `admin` | `links.create.basic,links.read,links.create,links.update,links.delete` |
+| 访客 | `guest` | 公开页面、短链跳转 |
+| 普通用户 | `user` | `links.create.basic` |
+| 管理员 | `admin` | `links.create.basic`、`links.read`、`links.create`、`links.update`、`links.delete` |
 
 | 权限 | 允许的操作 |
 | --- | --- |
@@ -139,6 +143,6 @@ id = "YOUR_KV_NAMESPACE_ID_HERE"
 | `links.update` | 编辑已有短链（仅 admin） |
 | `links.delete` | 删除已有短链（仅 admin） |
 
-中心的「应用授权」页面会显示实际授予的权限。显示「权限 · 无」表示该账号的应用权限列表为空，需要在中心重新授权。角色本身不自动授予权限。更新授权时填写账号所需的全部权限，因为中心会替换该账号在本应用的原权限列表。
+中心的「应用授权」页面显示账号的权限组。标准组仅需组名，中心返回的详细权限数组为空时，应用仍按组授予对应功能。未登录、无应用授权、显式 `guest` 以及未知组仅能使用公开功能。受保护接口在缺少或过期会话时返回 401，权限不足时返回 403，认证服务不可用时返回 503。
 
-升级前请为需要使用首页创建功能的已有账号补授 `links.create.basic`。已经授予的四项后台权限继续有效。匿名访客仍可打开已分享的短链，创建短链需要登录并获得基础创建权限。
+旧 `member` 组应由中心管理员改授标准 `user` 组。旧 `admin` 组在新规范下拥有全部应用管理权限；迁移前应核对已有管理员授权范围。本应用的短链是共享数据，无需以用户名或用户 ID 迁移 KV 记录。匿名访客仍可打开已分享的短链，创建短链需要有效的普通用户或管理员组会话。

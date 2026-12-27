@@ -21,7 +21,7 @@ export function getFrontendHTML({ signedIn = false, canCreate = false, canManage
       ${resultMarkup()}
     </section>` : `<section class="card center">
       <h2>${signedIn ? '暂无短链创建权限' : '登录后创建短链'}</h2>
-      <p class="notice">${signedIn ? '请联系 1017K 管理员授予基础短链创建权限。' : '请使用已获得短链应用授权的 1017K 账号登录。'}</p>
+      <p class="notice">${signedIn ? '请联系 1017K 管理员授予短链应用的普通用户或管理员权限组。' : '请使用已获得短链应用授权的 1017K 账号登录。'}</p>
       <div class="actions">${signedIn ? '<a href="/auth/account?section=apps" class="button ghost">查看应用授权</a>' : '<key1017-login-button return-to="/" label="登录 1017K"></key1017-login-button>'}</div>
     </section>`}
     ${canManage ? '<p class="notice">需要自定义短码、永久链接或编辑已有短链？<a href="/admin">进入管理后台</a></p>' : ''}
